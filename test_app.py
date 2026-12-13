@@ -24,7 +24,15 @@ def test_digest_is_stable_and_complete():
              "subject": "Retki", "content": "Eväät mukaan"}]
     marks = [{"date": dt.date(2026, 12, 14), "hour": 2, "student": "Aino", "description": "Läksyt tekemättä",
               "code": "L", "course": "MA", "teacher": None, "comment": None}]
-    out = format_digest(msgs, marks)
-    assert out == format_digest(msgs, marks)
+    exams = [
+        {"date": dt.date(2026, 12, 18), "student": "Aino", "title": "Matematiikka", "info": "Luvut 1-3",
+         "grade": None, "verbal_grade": None},
+        {"date": dt.date(2026, 12, 1), "student": "Aino", "title": "Englanti", "info": None,
+         "grade": "9", "verbal_grade": "Hyvä työ"},
+    ]
+    out = format_digest(msgs, marks, exams)
+    assert out == format_digest(msgs, marks, exams)
+    assert "- 2026-12-18 | Aino | Matematiikka | Luvut 1-3\n" in out
+    assert "- 2026-12-01 | Aino | Englanti | arvosana: 9 Hyvä työ\n" in out
     assert "2026-12-14 09:05 | Aino | Opettaja | Retki\nEväät mukaan" in out
     assert "- 2026-12-14 2. tunti | Aino | Läksyt tekemättä (L) | MA" in out

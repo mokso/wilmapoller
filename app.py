@@ -16,6 +16,7 @@ TZ = ZoneInfo(os.getenv("TZ", "Europe/Helsinki"))
 SYNC_TIMES = [dt.time.fromisoformat(t.strip()) for t in os.getenv("SYNC_TIMES", "07:30,15:30,20:00").split(",")]
 DIGEST_MESSAGES = int(os.getenv("DIGEST_MESSAGES", "15"))
 DIGEST_MARKS = int(os.getenv("DIGEST_MARKS", "30"))
+DIGEST_EXAMS = int(os.getenv("DIGEST_EXAMS", "15"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -44,6 +45,20 @@ CREATE TABLE IF NOT EXISTS marks (
     comment text,
     first_seen timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (student_id, key)
+);
+CREATE TABLE IF NOT EXISTS exams (
+    student_id text NOT NULL,
+    id integer NOT NULL,
+    student text NOT NULL,
+    date date NOT NULL,
+    title text NOT NULL,
+    course text NOT NULL,
+    info text,
+    grade text,
+    verbal_grade text,
+    teachers text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (student_id, id)
 );
 """
 
@@ -89,7 +104,19 @@ async def sync(pool: asyncpg.Pool) -> None:
                     sid, k.key, student.name, k.date, k.hour, k.type.code, k.type.description,
                     k.type.color, k.course, k.teacher, k.comment or k.clarification,
                 )
-            log.info("%s: %d new messages, %d marks in range", student.name, len(new), len(report.marks))
+            exams = await client.get_exams(user_id=sid)
+            for x in exams:  # info and grade change over time, so update in place
+                await pool.execute(
+                    "INSERT INTO exams (student_id, id, student, date, title, course, info, grade, verbal_grade, teachers)"
+                    " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (student_id, id) DO UPDATE SET"
+                    " date=EXCLUDED.date, title=EXCLUDED.title, course=EXCLUDED.course, info=EXCLUDED.info,"
+                    " grade=EXCLUDED.grade, verbal_grade=EXCLUDED.verbal_grade, teachers=EXCLUDED.teachers, updated_at=now()"
+                    " WHERE (exams.date, exams.title, exams.info, exams.grade, exams.verbal_grade, exams.teachers)"
+                    " IS DISTINCT FROM (EXCLUDED.date, EXCLUDED.title, EXCLUDED.info, EXCLUDED.grade, EXCLUDED.verbal_grade, EXCLUDED.teachers)",
+                    sid, x.id, student.name, x.date, x.title, x.course, x.info, x.grade, x.verbal_grade,
+                    ", ".join(x.teacher_names),
+                )
+            log.info("%s: %d new messages, %d marks, %d exams", student.name, len(new), len(report.marks), len(exams))
 
 
 async def scheduler(app: web.Application) -> None:
@@ -139,7 +166,16 @@ async def index(request: web.Request) -> web.Response:
         f'<td>{e(k["course"] or "")}</td><td>{e(k["comment"] or "")}</td></tr>'
         for k in marks
     )
-    body = f"<h1>Viestit</h1><table>{rows}</table><h1>Tuntimerkinnät</h1><table>{mrows}</table>"
+    upcoming = await pool.fetch("SELECT * FROM exams WHERE date >= current_date ORDER BY date, id")
+    past = await pool.fetch("SELECT * FROM exams WHERE date < current_date ORDER BY date DESC, id LIMIT 30")
+    xrow = lambda x: (  # noqa: E731
+        f'<tr><td>{x["date"]:%d.%m.}</td><td>{e(x["student"])}</td><td>{e(x["title"])}</td>'
+        f'<td>{e(x["info"] or "")}</td><td><b>{e(x["grade"] or "")}</b> {e(x["verbal_grade"] or "")}</td></tr>'
+    )
+    xrows = (f'<tr><th colspan="5" align="left">Tulevat</th></tr>{"".join(map(xrow, upcoming))}'
+             f'<tr><th colspan="5" align="left">Menneet</th></tr>{"".join(map(xrow, past))}')
+    body = (f"<h1>Kokeet</h1><table>{xrows}</table><h1>Viestit</h1><table>{rows}</table>"
+            f"<h1>Tuntimerkinnät</h1><table>{mrows}</table>")
     return web.Response(text=PAGE.format(body=body), content_type="text/html")
 
 
@@ -156,9 +192,14 @@ async def message(request: web.Request) -> web.Response:
     return web.Response(text=PAGE.format(body=body), content_type="text/html")
 
 
-def format_digest(msgs, marks) -> str:
+def format_digest(msgs, marks, exams) -> str:
     """Stable plain-text listing: Hermes' monitor runs the LLM only when this text changes."""
-    out = ["# Viestit"]
+    out = ["# Kokeet"]
+    for x in exams:
+        grade = " | arvosana: " + " ".join(g for g in (x["grade"], x["verbal_grade"]) if g) if x["grade"] or x["verbal_grade"] else ""
+        info = f" | {x['info']}" if x["info"] else ""
+        out.append(f"- {x['date']:%Y-%m-%d} | {x['student']} | {x['title']}{info}{grade}")
+    out.append("\n# Viestit")
     for m in msgs:
         out.append(f"\n## {m['sent_at']:%Y-%m-%d %H:%M} | {m['student']} | {m['sender']} | {m['subject']}\n{m['content'][:2000]}")
     out.append("\n# Tuntimerkinnät")
@@ -173,7 +214,9 @@ async def digest(request: web.Request) -> web.Response:
     pool = request.app["pool"]
     msgs = await pool.fetch("SELECT * FROM messages ORDER BY sent_at DESC, id DESC LIMIT $1", DIGEST_MESSAGES)
     marks = await pool.fetch("SELECT * FROM marks ORDER BY date DESC, hour DESC NULLS LAST, key LIMIT $1", DIGEST_MARKS)
-    return web.Response(text=format_digest(msgs, marks))
+    # Newest by date, so the listing only changes when an exam is added or edited, not as days pass.
+    exams = await pool.fetch("SELECT * FROM exams ORDER BY date DESC, id LIMIT $1", DIGEST_EXAMS)
+    return web.Response(text=format_digest(msgs, marks, exams))
 
 
 def make_app() -> web.Application:
