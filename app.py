@@ -123,8 +123,10 @@ async def scheduler(app: web.Application) -> None:
     while True:
         try:
             await sync(app["pool"])
+            app["status"]["ok"] = dt.datetime.now(TZ)
         except Exception:
             log.exception("sync failed")
+            app["status"]["failed"] = dt.datetime.now(TZ)
         wake = next_run(dt.datetime.now(TZ), SYNC_TIMES)
         log.info("next sync %s", wake.isoformat())
         await asyncio.sleep((wake - dt.datetime.now(TZ)).total_seconds())
@@ -174,7 +176,12 @@ async def index(request: web.Request) -> web.Response:
     )
     xrows = (f'<tr><th colspan="5" align="left">Tulevat</th></tr>{"".join(map(xrow, upcoming))}'
              f'<tr><th colspan="5" align="left">Menneet</th></tr>{"".join(map(xrow, past))}')
-    body = (f"<h1>Kokeet</h1><table>{xrows}</table><h1>Viestit</h1><table>{rows}</table>"
+    st = request.app["status"]
+    ok, failed = st.get("ok"), st.get("failed")
+    status = f"Wilma päivitetty {ok:%d.%m. %H:%M}" if ok else "Wilmaa ei ole vielä synkattu"
+    if failed and (not ok or failed > ok):
+        status += f' · <b style="color:#c00">synkka epäonnistui {failed:%d.%m. %H:%M}, katso lokit</b>'
+    body = (f"<p>{status}</p><h1>Kokeet</h1><table>{xrows}</table><h1>Viestit</h1><table>{rows}</table>"
             f"<h1>Tuntimerkinnät</h1><table>{mrows}</table>")
     return web.Response(text=PAGE.format(body=body), content_type="text/html")
 
@@ -221,6 +228,7 @@ async def digest(request: web.Request) -> web.Response:
 
 def make_app() -> web.Application:
     app = web.Application()
+    app["status"] = {}  # last sync ok/failed times; a dict so it can change after startup
     app.cleanup_ctx.append(lifecycle)
     app.add_routes([web.get("/", index), web.get("/m/{sid}/{id:\\d+}", message), web.get("/api/digest", digest)])
     return app
